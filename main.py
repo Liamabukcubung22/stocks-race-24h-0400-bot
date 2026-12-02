@@ -48,7 +48,7 @@ SL_BPS = 150            # sell everything this far below average fill price
 HOLD_MAX_BARS = 240     # time exit, bars after the entry was decided
 COOLDOWN_BARS = 30      # bars to wait after a REJECTED order (spam guard)
 SIZE_USDC = 250.0       # dollars per entry (25% of starting equity)
-SPLIT = 2               # orders each buy / sell is split into
+SPLIT = 3               # orders each buy / sell is split into
 MAX_SLIPPAGE_BPS = 300  # fills move far less than this in one minute
 
 SYMBOLS = ("NVDAX", "QQQX", "SPYX", "TSLAX")
