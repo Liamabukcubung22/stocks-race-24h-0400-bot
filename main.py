@@ -26,8 +26,8 @@ Strategy per asset (one set of parameters for all four):
 Every round trip costs ~31 bps (10 bps fee + 5 bps slippage each way,
 plus tiny pool impact at this size), so the +120 bps target sits well
 above cost. Backtest on the frozen dev window (official grade-local):
-net PnL +$9.37, 22 trades, 0 rejected, +$6.36 at 2x fees, 5 of 6
-four-hour blocks positive.
+net PnL +$8.93, 33 trades, 0 rejected, +$5.91 at 2x fees, 5 of 6
+four-hour blocks and 17 of 19 six-hour rolling windows positive.
 
 Deterministic: no clock, no network, no randomness, no files outside the
 repo. All decisions come from the bars the harness sends and the fills it
