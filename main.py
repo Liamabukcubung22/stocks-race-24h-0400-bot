@@ -12,12 +12,16 @@ Strategy per asset (one set of parameters for all four):
 - Buy $250 (25% of starting equity) when the close is >= 0.70% below
   EMA120. The buy is sent as two $125 orders: same economics (fills at one
   open pay impact on their combined size), it just scales the entry in.
-- Sell everything at +1.20% vs the volume-weighted average FILL price
-  (from the fills the harness reports, never from a guess), again as two
-  orders splitting the quantity.
-- Stop-loss: sell everything at -1.50% vs the average fill price.
-- Time exit: sell everything 240 bars (~4h) after the entry.
-- 60-bar cooldown after a full exit before re-entering the same asset.
+- Sell everything at +1.20% vs the CLOSE THAT TRIGGERED THE ENTRY (the
+  dip bar's close), again as two orders splitting the quantity. The fill
+  happens at the next bar's open, after the dip bar, so measuring the
+  target from the fill price instead would give away the edge: the open
+  is usually already part-recovered.
+- Stop-loss: sell everything at -1.50% vs the trigger close.
+- Time exit: sell everything 240 bars (~4h) after the entry was decided.
+- No cooldown after an exit: if the dip is still there, re-enter.
+  (A rejected order still cools the asset for 30 bars so a persistent
+  rejection can never spam the same order bar after bar.)
 
 Every round trip costs ~31 bps (10 bps fee + 5 bps slippage each way,
 plus tiny pool impact at this size), so the +120 bps target sits well
@@ -41,8 +45,8 @@ EMA_LEN = 120
 DIP_BPS = 70            # buy when the close is this far below EMA120
 TP_BPS = 120            # sell everything this far above average fill price
 SL_BPS = 150            # sell everything this far below average fill price
-HOLD_MAX_BARS = 240     # time exit, bars after the entry fill
-COOLDOWN_BARS = 60      # bars to wait after a full exit before re-entering
+HOLD_MAX_BARS = 240     # time exit, bars after the entry was decided
+COOLDOWN_BARS = 30      # bars to wait after a REJECTED order (spam guard)
 SIZE_USDC = 250.0       # dollars per entry (25% of starting equity)
 SPLIT = 2               # orders each buy / sell is split into
 MAX_SLIPPAGE_BPS = 300  # fills move far less than this in one minute
@@ -56,10 +60,10 @@ class AssetState:
     def __init__(self):
         self.closes = []          # closes in dollars, oldest first
         self.ema = None           # EMA(EMA_LEN) of closes
-        self.avg_price = None     # volume-weighted average fill price, dollars
-        self.t0 = -1              # bar of the entry fill
+        self.ref = None           # close that triggered the entry, dollars
+        self.t0 = -1              # bar the entry was decided on
         self.entry_pending = False  # entry ordered, fills not yet all seen
-        self.cool_until = -1      # bar before which no new entry
+        self.cool_until = -1      # bar before which no new entry (rejects)
 
     def on_close(self, close):
         self.closes.append(close)
@@ -70,7 +74,7 @@ class AssetState:
             self.ema += k * (close - self.ema)
 
     def reset_position(self):
-        self.avg_price = None
+        self.ref = None
         self.t0 = -1
         self.entry_pending = False
 
@@ -92,9 +96,11 @@ def _price_dollars(state, symbol):
 def _process_fills(state, batch):
     """Fold the previous batch's fills into per-asset state.
 
-    Entry buys set the average fill price (weighted by filled quantity). A
-    rejected buy clears its pending flag and cools the asset down so a
+    Only the pending flags live here: a filled entry clears its flag, a
+    rejected order clears it too and cools the asset for 30 bars so a
     persistent rejection can never spam the same order bar after bar.
+    Targets are measured from the trigger close (see on_batch), not from
+    fill prices, so fills carry no price state.
     """
     for fill in batch.get("fills", []):
         symbol = fill.get("symbol")
@@ -103,46 +109,16 @@ def _process_fills(state, batch):
         asset = _assets[symbol]
         cid = fill.get("client_id")
         kind = _pending.pop(cid, (None, None))[0] if cid in _pending else None
-        status = fill.get("status")
-        if status == "rejected":
+        if fill.get("status") == "rejected":
             if kind == "buy":
                 asset.entry_pending = False
-            asset.cool_until = max(asset.cool_until, state.seq + 30)
-            continue
-        if status != "filled":
-            continue
-        try:
-            qty = int(fill.get("qty", "0"))
-            price = int(fill.get("price", "0"))
-        except (TypeError, ValueError):
-            continue
-        if qty <= 0 or price <= 0:
-            continue
-        if fill.get("side") != "buy":
-            continue
-        scale = state.symbols[symbol]["price_scale"]
-        price_dollars = price / (10 ** scale)
-        if asset.avg_price is None:
-            asset.avg_price = price_dollars
-            asset._bought_qty = qty
-        else:
-            total = asset._bought_qty + qty
-            asset.avg_price = (
-                asset.avg_price * asset._bought_qty + price_dollars * qty
-            ) / total
-            asset._bought_qty = total
-        if kind == "buy":
+            asset.cool_until = max(asset.cool_until, state.seq + COOLDOWN_BARS)
+        elif fill.get("status") == "filled" and kind == "buy":
             asset.entry_pending = False
-            if asset.t0 < 0:
-                asset.t0 = state.seq
     # A position that is gone (sold, or flattened) resets its asset state.
     for symbol, asset in _assets.items():
-        if symbol not in state.positions and asset.avg_price is not None:
+        if symbol not in state.positions and asset.ref is not None:
             asset.reset_position()
-
-
-# Bought quantity per open position (raw units), for the average price.
-AssetState._bought_qty = 0
 
 
 def _buy_orders(state, symbol):
@@ -196,7 +172,7 @@ def on_batch(state, batch):
 
         if qty <= 0:
             # Flat: enter only after the cooldown, on a real dip.
-            if asset.entry_pending or asset.avg_price is not None:
+            if asset.entry_pending or asset.ref is not None:
                 continue
             if state.seq < asset.cool_until:
                 continue
@@ -205,19 +181,20 @@ def on_batch(state, batch):
                 orders.extend(made)
                 if made:
                     asset.entry_pending = True
+                    asset.ref = close
+                    asset.t0 = state.seq
             continue
 
         # Holding: exit on target, stop, or time — never add to a loser.
-        avg = asset.avg_price
-        if avg is None:
+        ref = asset.ref
+        if ref is None:
             continue
         if (
-            close >= avg * (1 + TP_BPS / 10000.0)
-            or close <= avg * (1 - SL_BPS / 10000.0)
+            close >= ref * (1 + TP_BPS / 10000.0)
+            or close <= ref * (1 - SL_BPS / 10000.0)
             or (asset.t0 >= 0 and state.seq - asset.t0 >= HOLD_MAX_BARS)
         ):
             orders.extend(_sell_orders(state, symbol, qty))
-            asset.cool_until = state.seq + COOLDOWN_BARS
     return orders
 
 
